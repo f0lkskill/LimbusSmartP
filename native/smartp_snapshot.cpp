@@ -471,12 +471,18 @@ bool ReadUnitStatic(Arena &arena, int faction, int action_index,
                   (uint32_t)(skill_base + 2 + j),
                   (uint32_t)(skill_base + 10 + j), 0, 0,
                   "SkillModel::_skillData");
+        /* 必须同时读 id 和 _defenseType：只把 _skillData 指针当技能 id 会
+         * 让 locator/技能池全部错位，决策只能看到上一回合残留的守备技能。 */
         arena.add(WARP_PLUGIN_ARENA_FIELD_GET,
                   (uint32_t)(skill_base + 10 + j),
                   (uint32_t)(skill_base + 18 + j), 0, 0,
+                  "SkillDataModel::id");
+        arena.add(WARP_PLUGIN_ARENA_FIELD_GET,
+                  (uint32_t)(skill_base + 10 + j),
+                  (uint32_t)(skill_base + 26 + j), 0, 0,
                   "SkillDataModel::_defenseType");
     }
-    const int kwBase = skill_base + 26;
+    const int kwBase = skill_base + 34;
     for (int k = 0; k < kUnitKeywordCount; k++) {
         char text[248];
         std::snprintf(text, sizeof(text),
@@ -496,13 +502,13 @@ bool ReadUnitStatic(Arena &arena, int faction, int action_index,
 
     int count = (int)low32(arena.h(skill_base + 1));
     for (int j = 0; j < std::min(count, 8); j++) {
-        uint32_t sid = decode_obscured(arena.h(skill_base + 10 + j));
-        if (!sid)
+        uint32_t sid = decode_obscured(arena.h(skill_base + 18 + j));
+        if (!sid || sid > 50000000)
             continue;
         UnitSkill skill;
         skill.id = (int)sid;
         skill.def_type =
-            (int)decode_obscured(arena.h(skill_base + 18 + j));
+            (int)decode_obscured(arena.h(skill_base + 26 + j));
         skill.index = j;
         skill.data = arena.h(skill_base + 10 + j);
         out.skills.push_back(skill);
