@@ -49,6 +49,15 @@ const char *SinName(int attr) {
     return "";
 }
 
+double NowMs() {
+    static LARGE_INTEGER freq = {};
+    if (!freq.QuadPart)
+        QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
 }  // namespace
 
 bool ReadBattleState(Arena &arena, BattleState &out) {
@@ -592,8 +601,13 @@ std::vector<Unit> ReadUnitsDynamicBatch(
     const int per_run = (WARP_PLUGIN_ARENA_HANDLES - 4) / kUnitDynamicCount;
     if (per_run <= 0)
         return out;
+    const long rec0 = arena.records();
+    const double t0 = NowMs();
+    int unit_runs = 0;
+    int unit_fail = 0;
     for (int start = 0; start < (int)targets.size(); start += per_run) {
         int end = std::min(start + per_run, (int)targets.size());
+        ++unit_runs;
         arena.reset();
         for (int i = start; i < end; i++) {
             int base = 4 + (i - start) * kUnitDynamicCount;
@@ -612,8 +626,11 @@ std::vector<Unit> ReadUnitsDynamicBatch(
                           (uint32_t)(base + k), 0, 0, text);
             }
         }
-        if (!arena.run())
+        if (!arena.run()) {
+            unit_fail++;
             continue;
+        }
+        unit_fail += arena.failed();
         for (int i = start; i < end; i++) {
             int base = 4 + (i - start) * kUnitDynamicCount;
             uint64_t ptr = targets[i].action_unit;
@@ -624,6 +641,9 @@ std::vector<Unit> ReadUnitsDynamicBatch(
             out[i] = std::move(unit);
         }
     }
+    smartp::Logf("units detail: n=%d runs=%d ms=%.1f rec=%ld fail=%d",
+                 (int)targets.size(), unit_runs, NowMs() - t0,
+                 arena.records() - rec0, unit_fail);
     return out;
 }
 
@@ -706,6 +726,9 @@ std::vector<std::vector<Buff>> ReadBuffsBatch(
     if (n == 0)
         return out;
 
+    const long rec_start = arena.records();
+    const double t_pass1 = NowMs();
+    int p1_fail = 0;
     /* 第一遍：每单位只读 _grantedBuffList 的长度。 */
     for (int start = 0; start < n; start += 40) {
         int end = std::min(start + 40, n);
@@ -723,12 +746,22 @@ std::vector<std::vector<Buff>> ReadBuffsBatch(
             arena.add(WARP_PLUGIN_ARENA_CONTAINER_LEN, 7,
                       (uint32_t)(8 + (i - start)), 0, 0, "");
         }
-        if (!arena.run())
+        if (!arena.run()) {
+            p1_fail++;
             return out;
+        }
+        p1_fail += arena.failed();
         for (int i = start; i < end; i++)
             counts[i] = std::min((int)low32(arena.h(8 + (i - start))), kLimit);
     }
 
+    const double t_pass1_end = NowMs();
+    const long rec_p1 = arena.records() - rec_start;
+    int buff_runs = 0;
+    int buff_fail = 0;
+    double expand_ms = 0;
+    int known_buffs = 0;
+    int nonzero_stack = 0;
     /* 第二遍：把多个单位打包进同一条 Arena。句柄 0-11 复用为临时对象，
      * 12 起每个 buff 占 3 个输出（id / stack / turn），最多 17 个 buff。 */
     int idx = 0;
@@ -758,6 +791,7 @@ std::vector<std::vector<Buff>> ReadBuffsBatch(
             continue;
         }
 
+        const double t_run = NowMs();
         arena.reset();
         for (const GroupUnit &unit : group) {
             const BuffTarget &target = targets[unit.target];
@@ -786,10 +820,15 @@ std::vector<std::vector<Buff>> ReadBuffsBatch(
                           (uint32_t)(base + 2), 0, "");
             }
         }
+        ++buff_runs;
         if (!arena.run()) {
+            buff_fail++;
+            expand_ms += NowMs() - t_run;
             idx = scan;
             continue;
         }
+        expand_ms += NowMs() - t_run;
+        buff_fail += arena.failed();
         for (const GroupUnit &unit : group) {
             std::vector<Buff> &dst = out[unit.target];
             for (int b = 0; b < unit.count; b++) {
@@ -799,13 +838,21 @@ std::vector<std::vector<Buff>> ReadBuffsBatch(
                 buff.keyword = BuffName(buff.id);
                 if (buff.keyword.empty())
                     continue;
+                known_buffs++;
                 buff.stack = (int)arena.h(base + 1);
                 buff.turn = (int)arena.h(base + 2);
+                if (buff.stack != 0)
+                    nonzero_stack++;
                 dst.push_back(std::move(buff));
             }
         }
         idx = scan;
     }
+    smartp::Logf("buffs detail: n=%d pass1=%.1fms(rec=%ld fail=%d) "
+                 "expand=%.1fms runs=%d rec=%ld fail=%d known=%d stack_nz=%d",
+                 n, t_pass1_end - t_pass1, rec_p1, p1_fail, expand_ms,
+                 buff_runs, arena.records() - rec_start - rec_p1, buff_fail,
+                 known_buffs, nonzero_stack);
     return out;
 }
 
@@ -913,8 +960,19 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
 
     DWORD t_actions = GetTickCount();
     std::vector<ActionInfo> actions[2];
+    const long act_rec0 = arena.records();
+    const long act_run0 = arena.runs();
+    const double act_t0 = NowMs();
     actions[kFactionPlayer] = ReadActions(arena, kFactionPlayer);
+    const double act_t1 = NowMs();
+    const long act_run1 = arena.runs();
     actions[kFactionEnemy] = ReadActions(arena, kFactionEnemy);
+    smartp::Logf("actions detail: player=%.1fms(n=%d runs=%ld) "
+                 "enemy=%.1fms(n=%d runs=%ld) rec=%ld",
+                 act_t1 - act_t0, (int)actions[kFactionPlayer].size(),
+                 act_run1 - act_run0, NowMs() - act_t1,
+                 (int)actions[kFactionEnemy].size(),
+                 arena.runs() - act_run1, arena.records() - act_rec0);
 
     DWORD t_units = GetTickCount();
 
