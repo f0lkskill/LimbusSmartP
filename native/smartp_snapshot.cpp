@@ -127,9 +127,9 @@ std::vector<ActionInfo> ReadActionChunk(Arena &arena, int faction,
                                         const std::vector<int> &indexes) {
     AddDictPrefix(arena, faction);
     std::map<int, int> layout;
-    /* 句柄 0-7 留给前缀/临时对象；每个 action 占 17 个句柄，
-     * 3 个一批是 8 + 51 = 59，仍在 64 个句柄限制内。 */
-    int base = 8;
+    /* 句柄 4-16 是临时对象；每个 action 占 15 个输出句柄，
+     * 3 个一批是 17 + 45 = 62，仍在 64 个句柄限制内。 */
+    int base = 17;
     for (int ai : indexes) {
         layout[ai] = base;
         arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)ai, 4, 0, "");
@@ -163,7 +163,7 @@ std::vector<ActionInfo> ReadActionChunk(Arena &arena, int faction,
                       (uint32_t)(base + 7 + j), 0, 0,
                       "UnitSinModel::_skillId");
         }
-        base += 17;
+        base += 15;
     }
     std::vector<ActionInfo> out;
     if (!arena.run() || arena.h(3) == 0)
