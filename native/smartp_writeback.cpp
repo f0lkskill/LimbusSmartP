@@ -169,7 +169,14 @@ bool ApplyDefense(Arena &arena, const Slot &slot, int enemy_index,
     return true;
 }
 
-bool SyncSlotUi(Arena &arena, bool reveal, bool normal) {
+bool SyncSlotUi(Arena &arena, bool reveal, bool normal,
+                const std::vector<uint64_t> &changed_actions) {
+    if (changed_actions.empty())
+        return false;
+
+    /* 先只读 12 个 UI 槽的 _sinAction 指针，找出这次真正改动过的槽；
+     * 再用第二遍只为这些槽调用 SetData/UpdateState。旧实现无论改了几个槽
+     * 都会刷新整个列表，是 P 接管后 UI 卡顿的主要来源之一。 */
     arena.reset();
     arena.add(WARP_PLUGIN_ARENA_STATIC, 0, 5, 0, 0,
               "BattleUI.BattleUIRoot::_instance");
@@ -183,6 +190,40 @@ bool SyncSlotUi(Arena &arena, bool reveal, bool normal) {
               "_sinActionSlotList");
     arena.add(WARP_PLUGIN_ARENA_CONTAINER_LEN, 8, 9, 0, 0, "");
     for (int idx = 0; idx < kUiSlotLimit; idx++) {
+        arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 8, (uint32_t)idx,
+                  (uint32_t)(20 + idx), 0, "");
+        arena.add(WARP_PLUGIN_ARENA_FIELD_GET, (uint32_t)(20 + idx),
+                  (uint32_t)(32 + idx), 0, 0,
+                  "BattleUI.Operation.NewOperationSinActionSlot::_sinAction");
+    }
+    if (!arena.run() || arena.h(8) == 0)
+        return false;
+
+    auto changed = [&](uint64_t ptr) {
+        return ptr && std::find(changed_actions.begin(), changed_actions.end(),
+                                ptr) != changed_actions.end();
+    };
+    std::vector<int> targets;
+    for (int idx = 0; idx < kUiSlotLimit; idx++) {
+        if (changed(arena.h(32 + idx)))
+            targets.push_back(idx);
+    }
+    if (targets.empty())
+        return false;
+
+    arena.reset();
+    arena.add(WARP_PLUGIN_ARENA_STATIC, 0, 5, 0, 0,
+              "BattleUI.BattleUIRoot::_instance");
+    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 5, 6, 0, 0,
+              "BattleUI.BattleUIRoot::_basicUIController");
+    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 6, 7, 0, 0,
+              "BattleUI.UIRoot.BattleBasicUIController::"
+              "_newOperationController");
+    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 7, 8, 0, 0,
+              "BattleUI.Operation.NewOperationController::"
+              "_sinActionSlotList");
+    for (size_t k = 0; k < targets.size() && k < (size_t)kUiSlotLimit; k++) {
+        int idx = targets[k];
         arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 8, (uint32_t)idx, 20, 0,
                   "");
         arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 20, 21, 0, 0,
@@ -192,9 +233,9 @@ bool SyncSlotUi(Arena &arena, bool reveal, bool normal) {
                   "_portraitSlot");
         arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 22, 23, 0, 0,
                   "BattleUI.Operation.NewOperationPortraitSlot::_view");
-        arena.add(WARP_PLUGIN_ARENA_OBJECT_VALID, 23, (uint32_t)(48 + idx), 0,
+        arena.add(WARP_PLUGIN_ARENA_OBJECT_VALID, 23, (uint32_t)(40 + k), 0,
                   0, "");
-        Invoke(arena, 20, (uint32_t)(36 + idx),
+        Invoke(arena, 20, (uint32_t)(44 + k),
                "NewOperationSinActionSlot|"
                "BattleUI.Operation.NewOperationSinActionSlot::SetData"
                "|h21|h23|i0", 0, 21);
@@ -202,12 +243,12 @@ bool SyncSlotUi(Arena &arena, bool reveal, bool normal) {
                   "BattleUI.Operation.NewOperationSinActionSlot::"
                   "_firstSinSlot");
         if (normal)
-            Invoke(arena, 20, 27,
+            Invoke(arena, 20, 56,
                    "NewOperationSinActionSlot|"
                    "BattleUI.Operation.NewOperationSinActionSlot::"
                    "UpdateStateForNormal|i0", 0, 21);
         if (reveal)
-            Invoke(arena, 25, 26,
+            Invoke(arena, 25, 57,
                    "NewOperationSinSlot|"
                    "BattleUI.Operation.NewOperationSinSlot::"
                    "RevelEquipedDefEffect", 0, 25);
@@ -216,15 +257,14 @@ bool SyncSlotUi(Arena &arena, bool reveal, bool normal) {
         return false;
     int called = 0;
     int view_ok = 0;
-    for (int i = 0; i < kUiSlotLimit; i++) {
-        if (arena.h(36 + i))
+    for (size_t k = 0; k < targets.size() && k < (size_t)kUiSlotLimit; k++) {
+        if (arena.h(44 + k))
             called++;
-        if (arena.h(48 + i))
+        if (arena.h(40 + k))
             view_ok++;
     }
-    Logf("ui: 指令槽刷新：SetData %d/%d 个有效槽（列表共 %d，空槽 %d）",
-         called, view_ok, (int)low32(arena.h(9)),
-         std::max(0, (int)low32(arena.h(9)) - view_ok));
+    Logf("ui: 指令槽刷新：SetData %d/%d 个改动槽（列表共 %d）", called,
+         (int)targets.size(), (int)low32(arena.h(9)));
     return called > 0;
 }
 
@@ -254,7 +294,8 @@ bool RefreshNativeTargets(Arena &arena) {
     return arena.run() && arena.h(1) != 0;
 }
 
-bool RecheckApplied(Arena &arena, const Snapshot &snap, const Plan &plan,
+bool RecheckApplied(Arena &arena, const Snapshot &snap,
+                    const std::vector<const PlanAction *> &changed,
                     std::vector<const Slot *> &bad_slots,
                     std::vector<const PlanAction *> &bad_actions,
                     std::vector<int> &bad_got) {
@@ -266,9 +307,10 @@ bool RecheckApplied(Arena &arena, const Snapshot &snap, const Plan &plan,
         int out;
     };
     std::vector<Target> targets;
-    for (const PlanAction &action : plan.actions) {
-        if (action.kind == 0)
+    for (const PlanAction *action_ptr : changed) {
+        if (!action_ptr || action_ptr->kind == 0)
             continue;
+        const PlanAction &action = *action_ptr;
         const Slot *slot = FindSlot(snap, action.slot, true);
         if (!slot)
             continue;
@@ -351,6 +393,16 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
         if (!action.defense)
             ordered.push_back(&action);
 
+    std::vector<const PlanAction *> changed_plan;
+    std::vector<uint64_t> changed_action_ptrs;
+    auto mark_changed = [&](const PlanAction *action, const Slot *slot) {
+        changed_plan.push_back(action);
+        if (slot && std::find(changed_action_ptrs.begin(),
+                              changed_action_ptrs.end(),
+                              slot->action_ptr) == changed_action_ptrs.end())
+            changed_action_ptrs.push_back(slot->action_ptr);
+    };
+
     for (const PlanAction *action_ptr : ordered) {
         const PlanAction &action = *action_ptr;
         const Slot *slot = FindSlot(snap, action.slot, true);
@@ -367,9 +419,7 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
             /* 完全接管模式：原版 P 已被阻止，空槽必须由我们自己补。 */
             if (!OwnerCanAct(*slot))
                 continue;
-            ActionInfo current;
-            if (ReadAction(arena, kFactionPlayer, slot->action_index, current) &&
-                current.select_id != 0)
+            if (slot->current_skill_id != 0)
                 continue;
             int entry_index = -1;
             bool use_defense = false;
@@ -421,6 +471,7 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
             }
             if (ok) {
                 out.applied++;
+                mark_changed(action_ptr, slot);
                 if (verbose)
                     Logf("apply: slot %d -> %d（原版空槽兜底）", action.slot,
                          available[entry_index].detail.id);
@@ -473,16 +524,13 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
         }
 
         bool use_defense = action.defense || entry.source == "defense";
-        ActionInfo current;
-        bool has_current =
-            ReadAction(arena, kFactionPlayer, slot->action_index, current);
+        /* 快照已经带了当前选招，不再为每个槽额外跑一次 ReadAction。 */
         if (use_defense) {
-            if (has_current && current.equipped && current.select_id != 0) {
+            if (slot->equipped && slot->current_skill_id != 0) {
                 out.skipped++;
                 continue;
             }
-        } else if (has_current &&
-                   (int)current.select_id == entry.detail.id) {
+        } else if ((int)slot->current_skill_id == entry.detail.id) {
             out.skipped++;
             continue;
         }
@@ -500,6 +548,7 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
         }
         if (ok) {
             out.applied++;
+            mark_changed(action_ptr, slot);
             out.reveal = out.reveal || need_reveal;
             if (verbose)
                 Logf("apply: slot %d -> %d target=%d defense=%d",
@@ -514,10 +563,12 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
     }
 
     DWORD plan_t1 = GetTickCount();
-    if (out.applied || out.skipped) {
+    /* 只有真正改写了槽位才需要刷新 UI / 回读校验；全跳过时不再白跑一遍
+     * 整个指令槽列表。 */
+    if (out.applied > 0) {
         bool normal = !snap.state.abnormality;
         auto flush = [&]() {
-            bool ok = SyncSlotUi(arena, out.reveal, normal);
+            bool ok = SyncSlotUi(arena, out.reveal, normal, changed_action_ptrs);
             out.ui_synced = ok;
             Logf("ui: 刷新指令槽 UI %s", ok ? "成功" : "失败");
             if (normal) {
@@ -526,16 +577,12 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
             }
         };
         flush();
-        if (normal) {
-            /* 不再 sleep 120ms 后二次刷新：那会把游戏主线程卡住一截。
-             * 普通战的下一次自然刷新会接上；这里只做一次同步。 */
-        }
 
         std::vector<const Slot *> bad_slots;
         std::vector<const PlanAction *> bad_actions;
         std::vector<int> bad_got;
         DWORD plan_t2 = GetTickCount();
-        if (!RecheckApplied(arena, snap, plan, bad_slots, bad_actions,
+        if (!RecheckApplied(arena, snap, changed_plan, bad_slots, bad_actions,
                             bad_got)) {
             std::string detail;
             for (size_t i = 0; i < bad_slots.size(); i++) {
@@ -560,7 +607,8 @@ void ApplyPlan(Arena &arena, const Snapshot &snap, const Plan &plan,
             bad_slots.clear();
             bad_actions.clear();
             bad_got.clear();
-            RecheckApplied(arena, snap, plan, bad_slots, bad_actions, bad_got);
+            RecheckApplied(arena, snap, changed_plan, bad_slots, bad_actions,
+                           bad_got);
             flush();
         }
         out.recheck_failed = (int)bad_slots.size();
