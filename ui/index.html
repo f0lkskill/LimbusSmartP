@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>智能P键 设置</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:22px 26px 30px; background:#17191d; color:#e8eaed;
+         font:14px/1.6 "Microsoft YaHei", "Segoe UI", sans-serif; }
+  h1 { font-size:20px; margin:0 0 2px; font-weight:600; }
+  .sub { color:#9aa0a6; font-size:12px; margin-bottom:18px; }
+  .toolbar { display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+             background:#202329; border:1px solid #30343b; border-radius:10px;
+             padding:12px 16px; margin-bottom:16px; }
+  .toolbar .grow { flex:1; min-width:220px; }
+  .toolbar .name { font-weight:600; }
+  .toolbar .desc { color:#9aa0a6; font-size:12px; }
+  .group { margin-bottom:16px; }
+  .group-head { display:flex; align-items:baseline; gap:10px; margin:0 2px 8px; }
+  .group-head .title { font-size:14px; font-weight:600; color:#c9d3e8; }
+  .group-head .note { color:#7f8792; font-size:12px; }
+  .card { background:#202329; border:1px solid #30343b; border-radius:10px;
+          overflow:hidden; }
+  .row { display:flex; align-items:flex-start; justify-content:space-between;
+         gap:18px; padding:11px 16px; border-bottom:1px solid #2a2e35; }
+  .row:last-child { border-bottom:0; }
+  .row .left { flex:1; min-width:0; }
+  .row .name { font-weight:600; font-size:13.5px; }
+  .tag { display:inline-block; margin-left:8px; padding:0 7px; border-radius:9px;
+         background:#2c3646; color:#8ab4f8; font-size:11px; line-height:18px;
+         vertical-align:1px; }
+  .row .desc { color:#9aa0a6; font-size:12px; margin-top:2px; }
+  .muted { color:#6f7681; }
+  input[type=checkbox] { width:18px; height:18px; accent-color:#6aa9ff;
+                         flex:none; margin-top:2px; cursor:pointer; }
+  button { border:0; border-radius:6px; padding:7px 14px; cursor:pointer;
+           font-size:13px; background:#6aa9ff; color:#10141a; font-weight:600; }
+  button.gray { background:#353a42; color:#e8eaed; font-weight:500; }
+  button:disabled { opacity:.5; cursor:default; }
+  .status { color:#8ab4f8; font-size:12px; min-height:18px; }
+  #index_weight, #marked_weight { width:80px; background:#2a2e35; color:#e8eaed;
+                  border:1px solid #3a3f47; border-radius:6px; padding:6px 8px;
+                  font-size:13px; }
+  .empty { color:#9aa0a6; padding:12px 16px; }
+</style>
+</head>
+<body>
+  <h1>智能P键 <span style="color:#6aa9ff">规则设置</span></h1>
+  <div class="sub">在战斗指令阶段按 P：自动替你选好技能和目标。每次按 P 都会重新判断；修改规则后从下一次按 P 生效。关掉总开关就完全回到原版。</div>
+
+  <div class="toolbar">
+    <div class="grow">
+      <div class="name">智能P键（总开关）</div>
+      <div class="desc">关闭后按 P 完全走原版，不再接管。</div>
+    </div>
+    <div class="status" id="status"></div>
+    <button id="reset" class="gray">恢复默认</button>
+    <button id="refresh" class="gray">刷新</button>
+    <input type="checkbox" id="master">
+  </div>
+
+  <div class="group">
+    <div class="group-head">
+      <span class="title">自动战斗</span>
+      <span class="note">进入指令阶段自动接管并开始回合。</span>
+    </div>
+    <div class="card">
+      <div class="row">
+        <div class="left">
+          <div class="name">自动执行 P 并按下回车</div>
+          <div class="desc">每回合进入指令阶段时自动执行一次 SmartP 选招，然后发送系统回车开始回合。只有游戏窗口在前台时才会发送按键。</div>
+        </div>
+        <input type="checkbox" id="auto_battle">
+      </div>
+    </div>
+  </div>
+
+  <div id="groups"></div>
+
+  <div class="group">
+    <div class="group-head">
+      <span class="title">权重</span>
+      <span class="note">指令目标与空闲拼点之间的取舍。</span>
+    </div>
+    <div class="card">
+      <div class="row">
+        <div class="left">
+          <div class="name">食指｜指令目标权重</div>
+          <div class="desc">越高越优先攻击带指令标记的目标；空闲拼点固定为 6，默认 6。</div>
+        </div>
+        <input type="number" id="index_weight" min="0.5" max="99" step="0.5">
+      </div>
+      <div class="row">
+        <div class="left">
+          <div class="name">食指｜标记技能权重</div>
+          <div class="desc">越高越优先使用带指令标记的技能；默认 8，略高于指令目标。</div>
+        </div>
+        <input type="number" id="marked_weight" min="0.5" max="99" step="0.5">
+      </div>
+    </div>
+  </div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('t') || '';
+const GROUP_NAME = {};
+function api(path, options) {
+  return fetch(path + '?t=' + encodeURIComponent(TOKEN), options).then(r => r.json());
+}
+function escapeHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+function render(s) {
+  document.getElementById('master').checked = !!s.enabled;
+  document.getElementById('status').textContent = s.enabled ? '运行中' : '已关闭';
+  document.getElementById('index_weight').value =
+    s.index_weight == null ? 6 : s.index_weight;
+  document.getElementById('marked_weight').value =
+    s.marked_weight == null ? 8 : s.marked_weight;
+  document.getElementById('auto_battle').checked = !!s.auto_battle;
+  const rules = s.rules || [];
+  const groups = s.groups || [];
+  const box = document.getElementById('groups');
+  box.innerHTML = groups.map(g => {
+    GROUP_NAME[g.id] = g.name;
+    const items = rules.filter(r => r.group === g.id);
+    if (!items.length) return '';
+    const rows = items.map(r => {
+      const tag = r.dependency ? '<span class="tag">' + escapeHtml(r.dependency) + '</span>' : '';
+      const def = r.enabled === r.default ? '' :
+        '<span class="muted">（默认' + (r.default ? '开' : '关') + '）</span>';
+      return '<div class="row"><div class="left">' +
+        '<div class="name">' + escapeHtml(r.name) + tag + '</div>' +
+        '<div class="desc">' + escapeHtml(r.desc) + def + '</div></div>' +
+        '<input type="checkbox" data-rule="' + escapeHtml(r.id) + '" ' +
+        (r.enabled ? 'checked' : '') + '></div>';
+    }).join('');
+    return '<div class="group"><div class="group-head">' +
+      '<span class="title">' + escapeHtml(g.name) + '</span>' +
+      '<span class="note">' + escapeHtml(g.desc) + '</span></div>' +
+      '<div class="card">' + rows + '</div></div>';
+  }).join('') || '<div class="empty">读取中…</div>';
+  box.querySelectorAll('input[data-rule]').forEach(el => {
+    el.onchange = () => apply({rule: el.dataset.rule, enabled: el.checked});
+  });
+}
+function apply(payload) {
+  return api('/api/apply', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(payload)
+  }).then(r => {
+    if (r.ok === false) document.getElementById('status').textContent = '失败：' + (r.error || '');
+    render(r);
+  }).catch(e => {
+    document.getElementById('status').textContent = '请求失败：' + e;
+  });
+}
+function refresh() {
+  api('/api/status').then(render).catch(e => {
+    document.getElementById('status').textContent = '读取失败：' + e;
+  });
+}
+document.getElementById('master').onchange = (e) => apply({enabled: e.target.checked});
+document.getElementById('index_weight').onchange = (e) =>
+  apply({index_weight: parseFloat(e.target.value)});
+document.getElementById('marked_weight').onchange = (e) =>
+  apply({marked_weight: parseFloat(e.target.value)});
+document.getElementById('auto_battle').onchange = (e) =>
+  apply({auto_battle: e.target.checked});
+document.getElementById('reset').onclick = () => apply({reset: true});
+document.getElementById('refresh').onclick = refresh;
+refresh();
+</script>
+</body>
+</html>

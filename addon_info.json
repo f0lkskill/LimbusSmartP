@@ -1,0 +1,21 @@
+{
+  "name": "智能P键",
+  "desc": "比原版P键更智能的P键策略，同时权衡拼点胜率、预估伤害与承伤，低胜率时改用守备、闪避或反击，并针对特定人格与队伍按专属思路出招（中指、蜘蛛巢、黑红派、食指等）。\n每个规则都能在设置面板里单独开关，关掉总开关就完全回到原版策略。0.9.0 起快照、写回和 P 键拦截全部在 smartp.dll 内完成，决策仍由插件目录里的 SmartPEngine.exe 负责。",
+  "authors": {
+    "FolkSkill": "https://space.bilibili.com/599331034"
+  },
+  "version": "0.9.3",
+  "permanent": false,
+  "provides": [
+    "smartp"
+  ],
+  "requires": [
+    "WarpHook",
+    "PaneLib"
+  ],
+  "settings": {
+    "enable": true,
+    "开发调试": false,
+    "自动注入": true
+  }
+}
