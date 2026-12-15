@@ -582,24 +582,25 @@ struct UnitReadTarget {
     uint64_t action_unit = 0;
 };
 
-/* 每单位 16 个输出句柄（15 个动态字段 + 单位指针），3 个单位一批，
- * 把原来每单位一次 Arena 往返压到每 3 个单位一次。 */
+/* 所有单位统一进这个队列；Arena 一次最多返回 64 个句柄，每单位 15 个
+ * 动态字段，句柄 0-3 只做前缀/临时对象，4 起放结果，所以每批最多 4 个
+ * 单位（4 * 15 = 60），按场地上的全部单位自动分段。单位指针直接用
+ * ActionInfo.unit（即 SinActionModel._unitModel），不再额外占输出句柄。 */
 std::vector<Unit> ReadUnitsDynamicBatch(
     Arena &arena, const std::vector<UnitReadTarget> &targets) {
     std::vector<Unit> out(targets.size());
-    constexpr int kPerUnit = kUnitDynamicCount + 1;
-    const int per_run = (WARP_PLUGIN_ARENA_HANDLES - 6) / kPerUnit;
+    const int per_run = (WARP_PLUGIN_ARENA_HANDLES - 4) / kUnitDynamicCount;
     if (per_run <= 0)
         return out;
     for (int start = 0; start < (int)targets.size(); start += per_run) {
         int end = std::min(start + per_run, (int)targets.size());
         arena.reset();
         for (int i = start; i < end; i++) {
-            int base = 6 + (i - start) * kPerUnit;
+            int base = 4 + (i - start) * kUnitDynamicCount;
             AppendDictPrefix(arena, targets[i].faction);
             arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3,
-                      (uint32_t)targets[i].action_index, 4, 0, "");
-            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+                      (uint32_t)targets[i].action_index, 0, 0, "");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 0, 1, 0, 0,
                       "SinActionModel::_unitModel");
             for (int k = 0; k < kUnitDynamicCount; k++) {
                 char text[248];
@@ -607,17 +608,15 @@ std::vector<Unit> ReadUnitsDynamicBatch(
                     text, sizeof(text),
                     "BattleUnitModel|BattleUnitModel::%s",
                     kUnitDynamicCalls[k].method);
-                arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5,
+                arena.add(WARP_PLUGIN_ARENA_CALL_INT, 1,
                           (uint32_t)(base + k), 0, 0, text);
             }
-            arena.add(WARP_PLUGIN_ARENA_COPY, 5, (uint32_t)(base + 15), 0, 0,
-                      "");
         }
         if (!arena.run())
             continue;
         for (int i = start; i < end; i++) {
-            int base = 6 + (i - start) * kPerUnit;
-            uint64_t ptr = arena.h(base + 15);
+            int base = 4 + (i - start) * kUnitDynamicCount;
+            uint64_t ptr = targets[i].action_unit;
             if (!ptr)
                 continue;
             Unit unit;
