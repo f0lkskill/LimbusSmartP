@@ -579,6 +579,7 @@ bool ReadUnit(Arena &arena, int faction, int action_index,
 struct UnitReadTarget {
     int faction = 0;
     int action_index = 0;
+    uint64_t action_unit = 0;
 };
 
 /* 每单位 16 个输出句柄（15 个动态字段 + 单位指针），3 个单位一批，
@@ -929,7 +930,7 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
         for (const ActionInfo &action : actions[faction]) {
             if (!action.unit || !unit_seen.insert(action.unit).second)
                 continue;
-            unit_targets.push_back({faction, action.index});
+            unit_targets.push_back({faction, action.index, action.unit});
         }
     }
     std::vector<Unit> units = ReadUnitsDynamicBatch(arena, unit_targets);
@@ -940,7 +941,7 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
         if (!FinalizeUnit(arena, unit_targets[k].faction,
                           unit_targets[k].action_index, unit_cache, unit))
             continue;
-        unit_index[unit.ptr] = snap.units.size();
+        unit_index[unit_targets[k].action_unit] = snap.units.size();
         for (const UnitSkill &skill : unit.skills)
             if (!locator.count(skill.id))
                 locator[skill.id] = {unit_targets[k].faction,
