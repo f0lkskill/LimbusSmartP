@@ -98,6 +98,19 @@ DWORD g_engine_ms = 0;
 DWORD g_apply_ms = 0;
 uint64_t g_auto_key_stage = 0;
 int g_auto_key_round = -1;
+DWORD g_auto_last_send = 0;
+int g_auto_attempts = 0;
+/* 最近一次真正完成接管的回合，用于判断自动 P 是否已被游戏处理。 */
+uint64_t g_takeover_stage = 0;
+int g_takeover_round = -1;
+
+uint64_t MakeAutoKey(const smartp::BattleState &state) {
+    uint64_t key = state.battle_manager
+                       ? state.battle_manager
+                       : ((uint64_t)state.stage << 32) | (uint32_t)state.round;
+    return key << 32 | (uint32_t)state.round;
+}
+
 /* 同一线程重入保护：原版 P 内部可能再次走到被挂钩的入口。 */
 thread_local bool t_in_takeover = false;
 
@@ -520,6 +533,8 @@ bool RunTakeover(void *self, void *method_info, SelectByWinRateFn original) {
         smartp::ApplyPlan(apply_arena, snapshot, outcome.plan, stats,
                           g_cfg->debug != 0);
         g_apply_ms = GetTickCount() - apply_started;
+        g_takeover_stage = MakeAutoKey(state);
+        g_takeover_round = snapshot.round;
         g_cfg->last_round = snapshot.round;
         g_cfg->applied = stats.applied;
         g_cfg->skipped = stats.skipped;
@@ -653,14 +668,28 @@ void Tick() {
     smartp::BattleState state;
     if (!smartp::ReadBattleState(arena, state) || !state.active)
         return;
-    uint64_t key = state.battle_manager
-                       ? state.battle_manager
-                       : ((uint64_t)state.stage << 32) | (uint32_t)state.round;
-    key = key << 32 | (uint32_t)state.round;
-    if (key == g_auto_key_stage && state.round == g_auto_key_round)
+    uint64_t key = MakeAutoKey(state);
+    bool same_round = (key == g_auto_key_stage &&
+                       state.round == g_auto_key_round);
+    if (same_round) {
+        /* 已经处理过本回合就不再按。P 发出后如果游戏没进管线（例如指令
+         * UI 还没准备好、窗口没拿到焦点），隔一会儿补按，最多 4 次。 */
+        if (g_takeover_stage == key && g_takeover_round == state.round)
+            return;
+        if (g_auto_attempts >= 4)
+            return;
+        if (now - g_auto_last_send < 800)
+            return;
+        g_auto_last_send = now;
+        g_auto_attempts++;
+        if (SendPKeyToGame())
+            smartp::Logf("auto: 补按 P（第 %d 次）", g_auto_attempts);
         return;
+    }
     g_auto_key_stage = key;
     g_auto_key_round = state.round;
+    g_auto_last_send = now;
+    g_auto_attempts = 1;
     /* 自动战斗等价于帮玩家按一次 P：走同一条被挂钩的同步管线，
      * 保留原版基线，避免整轮盲写。 */
     if (SendPKeyToGame())
