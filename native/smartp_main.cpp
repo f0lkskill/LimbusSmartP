@@ -429,11 +429,11 @@ void SetStatus(int status, int error = SMARTP_ERR_NONE) {
     g_cfg->last_error = error;
 }
 
-/* 接管期间在屏幕上方显示「正在计算」：主线程被阻塞时游戏 UI 画不出来，
+/* 接管期间在屏幕上方显示「但丁思考中」：主线程被阻塞时游戏 UI 画不出来，
  * 这个独立线程的小窗由 DWM 合成，仍然可见。 */
 struct LoadingOverlayGuard {
     LoadingOverlayGuard() {
-        smartp::OverlayShow(L"智能P键：正在计算最佳行动…");
+        smartp::OverlayShow(L"但丁思考中");
     }
     ~LoadingOverlayGuard() { smartp::OverlayHide(); }
 };
