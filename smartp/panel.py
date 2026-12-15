@@ -21,11 +21,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import rules
-import settings
+from . import rules, settings
 
 ADDON_NAME = '智能P键'
-ROOT = Path(__file__).resolve().parent
+# 本文件在 smartp/ 包内，插件根目录是它的上一级。
+ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = ROOT.parents[1]
 UI_FILE = ROOT / 'ui' / 'index.html'
 WEBVIEW_SCRIPT = ROOT / 'ui' / 'launch_webview.py'

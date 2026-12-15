@@ -13,11 +13,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-import rules
-import settings
+from . import rules, settings
 
-_HERE = Path(__file__).resolve().parent
-ENGINE_EXE = _HERE / 'native' / 'SmartPEngine.exe'
+ADDON_ROOT = Path(__file__).resolve().parent.parent
+ENGINE_EXE = ADDON_ROOT / 'native' / 'SmartPEngine.exe'
 
 # 内部 detail -> Snapshot v1 SkillView
 _DEF_NAME = {1: 'Guard', 2: 'Evade', 3: 'Counter'}

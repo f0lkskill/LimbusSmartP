@@ -22,8 +22,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-import rules  # noqa: E402
-import settings  # noqa: E402
+from smartp import rules, settings  # noqa: E402
 
 ADDON_NAME = ADDON_ARG['AddonName']  # type: ignore  # noqa: F821
 NAMESPACES = ADDON_ARG.get('Namespaces')  # type: ignore  # noqa: F821
@@ -328,7 +327,7 @@ def _register_panel() -> None:
 
 def _register_ui() -> None:
     try:
-        import panel as panel_mod
+        from smartp import panel as panel_mod
     except Exception as exc:  # noqa: BLE001
         log(f'设置面板模块加载失败：{exc!r}')
         return

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 
-from snapshot import (
+from .snapshot import (
     A_CALL_INT,
     A_CONTAINER_GET,
     A_CONTAINER_LEN,

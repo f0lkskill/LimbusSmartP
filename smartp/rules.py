@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-RULES_FILE = Path(__file__).resolve().parent / 'rules.json'
+ADDON_ROOT = Path(__file__).resolve().parent.parent
+RULES_FILE = ADDON_ROOT / 'rules.json'
 
 # group 顺序决定面板分组顺序
 GROUPS = (

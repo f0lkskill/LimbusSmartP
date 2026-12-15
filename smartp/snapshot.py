@@ -10,12 +10,8 @@ import sys
 import time
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
-
-import bindings as B
-from buff_keywords import BUFF_KEYWORDS
+from . import bindings as B
+from .buff_keywords import BUFF_KEYWORDS
 
 # WarpHook Arena 操作码（与 WARP_ARENA_* 一致）
 A_STATIC = 1

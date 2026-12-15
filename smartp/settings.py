@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-SETTINGS_FILE = Path(__file__).resolve().parent / 'settings.json'
+ADDON_ROOT = Path(__file__).resolve().parent.parent
+SETTINGS_FILE = ADDON_ROOT / 'settings.json'
 
 DEFAULTS = {
     'index_target_weight': 6.0,   # 食指指令目标权重；空闲拼点固定 +6
