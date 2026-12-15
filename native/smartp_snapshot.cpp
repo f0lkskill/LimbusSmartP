@@ -115,12 +115,17 @@ int FactionActionsLen(Arena &arena, int faction) {
     return (int)low32(arena.h(4));
 }
 
-void AddDictPrefix(Arena &arena, int faction) {
-    arena.reset();
+/* 追加一个阵营的字典前缀，不清空已有记录，供批量读取复用。 */
+void AppendDictPrefix(Arena &arena, int faction) {
     arena.add(WARP_PLUGIN_ARENA_STATIC, 0, 0, 0, 0, "SinManager::_instance");
     arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 0, 1, 0, 0,
               "SinManager::_sinActionDictionary");
     arena.add(WARP_PLUGIN_ARENA_DICT_ITER, 1, (uint32_t)faction, 2, 3, "");
+}
+
+void AddDictPrefix(Arena &arena, int faction) {
+    arena.reset();
+    AppendDictPrefix(arena, faction);
 }
 
 std::vector<ActionInfo> ReadActionChunk(Arena &arena, int faction,
@@ -386,27 +391,14 @@ void DeriveActionState(Unit &unit) {
                    !eroded && !uncontrollable && actionable;
 }
 
-bool ReadUnitDynamic(Arena &arena, int faction, int action_index, Unit &unit) {
-    AddDictPrefix(arena, faction);
-    arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)action_index, 4, 0,
-              "");
-    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
-              "SinActionModel::_unitModel");
-    for (int i = 0; i < kUnitDynamicCount; i++) {
-        char text[248];
-        std::snprintf(text, sizeof(text), "BattleUnitModel|BattleUnitModel::%s",
-                      kUnitDynamicCalls[i].method);
-        arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5, (uint32_t)(6 + i), 0, 0, text);
-    }
-    if (!arena.run() || arena.h(5) == 0)
-        return false;
-
+void ParseUnitDynamic(Arena &arena, int base, uint64_t ptr, int faction,
+                      Unit &unit) {
     unit = Unit();
-    unit.ptr = arena.h(5);
+    unit.ptr = ptr;
     unit.faction = faction;
     for (int i = 0; i < kUnitDynamicCount; i++) {
         const char *name = kUnitDynamicCalls[i].name;
-        uint64_t raw = arena.h(6 + i);
+        uint64_t raw = arena.h(base + i);
         if (std::strcmp(name, "speed") == 0) {
             unit.speed = signed32(raw);
         } else if (std::strcmp(name, "origin_speed") == 0) {
@@ -443,6 +435,23 @@ bool ReadUnitDynamic(Arena &arena, int faction, int action_index, Unit &unit) {
                 unit.alive_on_field = value;
         }
     }
+}
+
+bool ReadUnitDynamic(Arena &arena, int faction, int action_index, Unit &unit) {
+    AddDictPrefix(arena, faction);
+    arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)action_index, 4, 0,
+              "");
+    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+              "SinActionModel::_unitModel");
+    for (int i = 0; i < kUnitDynamicCount; i++) {
+        char text[248];
+        std::snprintf(text, sizeof(text), "BattleUnitModel|BattleUnitModel::%s",
+                      kUnitDynamicCalls[i].method);
+        arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5, (uint32_t)(6 + i), 0, 0, text);
+    }
+    if (!arena.run() || arena.h(5) == 0)
+        return false;
+    ParseUnitDynamic(arena, 6, arena.h(5), faction, unit);
     return true;
 }
 
@@ -521,25 +530,21 @@ bool ReadUnitStatic(Arena &arena, int faction, int action_index,
     return true;
 }
 
-bool ReadUnit(Arena &arena, int faction, int action_index,
-              UnitStaticCache &cache, Unit &unit) {
-    Unit dynamic;
-    if (!ReadUnitDynamic(arena, faction, action_index, dynamic))
-        return false;
-
-    auto cached = cache.find(dynamic.ptr);
+/* 动态字段已读出后，合并静态缓存并做合法性检查。 */
+bool FinalizeUnit(Arena &arena, int faction, int action_index,
+                  UnitStaticCache &cache, Unit &unit) {
+    auto cached = cache.find(unit.ptr);
     if (cached == cache.end() ||
-        cached->second.instance_id != dynamic.instance_id) {
+        cached->second.instance_id != unit.instance_id) {
         UnitStatic fresh;
         if (!ReadUnitStatic(arena, faction, action_index, fresh))
             return false;
-        fresh.instance_id = dynamic.instance_id;
+        fresh.instance_id = unit.instance_id;
         if (cache.size() >= 256)
             cache.clear();
-        cached = cache.emplace(dynamic.ptr, std::move(fresh)).first;
+        cached = cache.emplace(unit.ptr, std::move(fresh)).first;
     }
 
-    unit = dynamic;
     unit.unit_id = cached->second.unit_id;
     unit.origin_speed = cached->second.origin_speed;
     unit.faction = cached->second.faction;
@@ -551,13 +556,75 @@ bool ReadUnit(Arena &arena, int faction, int action_index,
         unit.speed = unit.origin_speed > 0 ? unit.origin_speed : 0;
     if (unit.unit_id <= 0 || unit.unit_id > 50000000 ||
         unit.instance_id <= 0 || unit.instance_id > 50000000) {
-        cache.erase(dynamic.ptr);
+        cache.erase(unit.ptr);
         return false;
     }
     unit.offense_level = unit.level;
     unit.defense_level = unit.level;
     DeriveActionState(unit);
     return true;
+}
+
+bool ReadUnit(Arena &arena, int faction, int action_index,
+              UnitStaticCache &cache, Unit &unit) {
+    Unit dynamic;
+    if (!ReadUnitDynamic(arena, faction, action_index, dynamic))
+        return false;
+    if (!FinalizeUnit(arena, faction, action_index, cache, dynamic))
+        return false;
+    unit = std::move(dynamic);
+    return true;
+}
+
+struct UnitReadTarget {
+    int faction = 0;
+    int action_index = 0;
+};
+
+/* 每单位 16 个输出句柄（15 个动态字段 + 单位指针），3 个单位一批，
+ * 把原来每单位一次 Arena 往返压到每 3 个单位一次。 */
+std::vector<Unit> ReadUnitsDynamicBatch(
+    Arena &arena, const std::vector<UnitReadTarget> &targets) {
+    std::vector<Unit> out(targets.size());
+    constexpr int kPerUnit = kUnitDynamicCount + 1;
+    const int per_run = (WARP_PLUGIN_ARENA_HANDLES - 6) / kPerUnit;
+    if (per_run <= 0)
+        return out;
+    for (int start = 0; start < (int)targets.size(); start += per_run) {
+        int end = std::min(start + per_run, (int)targets.size());
+        arena.reset();
+        for (int i = start; i < end; i++) {
+            int base = 6 + (i - start) * kPerUnit;
+            AppendDictPrefix(arena, targets[i].faction);
+            arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3,
+                      (uint32_t)targets[i].action_index, 4, 0, "");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+                      "SinActionModel::_unitModel");
+            for (int k = 0; k < kUnitDynamicCount; k++) {
+                char text[248];
+                std::snprintf(
+                    text, sizeof(text),
+                    "BattleUnitModel|BattleUnitModel::%s",
+                    kUnitDynamicCalls[k].method);
+                arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5,
+                          (uint32_t)(base + k), 0, 0, text);
+            }
+            arena.add(WARP_PLUGIN_ARENA_COPY, 5, (uint32_t)(base + 15), 0, 0,
+                      "");
+        }
+        if (!arena.run())
+            continue;
+        for (int i = start; i < end; i++) {
+            int base = 6 + (i - start) * kPerUnit;
+            uint64_t ptr = arena.h(base + 15);
+            if (!ptr)
+                continue;
+            Unit unit;
+            ParseUnitDynamic(arena, base, ptr, targets[i].faction, unit);
+            out[i] = std::move(unit);
+        }
+    }
+    return out;
 }
 
 bool ReadSkillDetail(Arena &arena, int faction, int action_index,
@@ -622,46 +689,158 @@ bool ReadSkillDetail(Arena &arena, int faction, int action_index,
     return true;
 }
 
-std::vector<Buff> ReadUnitBuffs(Arena &arena, int faction, int action_index) {
-    AddDictPrefix(arena, faction);
-    arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)action_index, 4, 0,
-              "");
-    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
-              "SinActionModel::_unitModel");
-    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 5, 6, 0, 0,
-              "BattleUnitModel::_buffDetail");
-    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 6, 7, 0, 0,
-              "BuffDetail::_grantedBuffList");
-    arena.add(WARP_PLUGIN_ARENA_CONTAINER_LEN, 7, 8, 0, 0, "");
+struct BuffTarget {
+    int faction = 0;
+    int action_index = 0;
+};
+
+/* 批量读取多个单位的 buff：先一次性读所有单位的数量，再按实际数量打包展开。
+ * 旧实现每个单位固定 2 次 Arena（一读数量、一展开），6 个单位就是 12 次；
+ * 现在通常 1 次数量 + 2~3 次展开即可。 */
+std::vector<std::vector<Buff>> ReadBuffsBatch(
+    Arena &arena, const std::vector<BuffTarget> &targets) {
     constexpr int kLimit = 12;
-    for (int i = 0; i < kLimit; i++) {
-        int base = 20 + i * 3;
-        arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 7, (uint32_t)i, 9, 0, "");
-        arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 9, 10, 0, 0,
-                  "BuffModel::_buffData");
-        arena.add(WARP_PLUGIN_ARENA_LOAD_OFFSET, 10, 0x20, (uint32_t)base, 0,
-                  "");
-        arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 9, 11, 0, 0,
-                  "BuffModel::_buffInfo");
-        arena.add(WARP_PLUGIN_ARENA_LOAD_OFFSET, 11, 0x6C,
-                  (uint32_t)(base + 1), 0, "");
-        arena.add(WARP_PLUGIN_ARENA_LOAD_OFFSET, 11, 0x70,
-                  (uint32_t)(base + 2), 0, "");
+    const int n = (int)targets.size();
+    std::vector<std::vector<Buff>> out(n);
+    std::vector<int> counts(n, 0);
+    if (n == 0)
+        return out;
+
+    /* 第一遍：每单位只读 _grantedBuffList 的长度。 */
+    for (int start = 0; start < n; start += 40) {
+        int end = std::min(start + 40, n);
+        arena.reset();
+        for (int i = start; i < end; i++) {
+            AppendDictPrefix(arena, targets[i].faction);
+            arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3,
+                      (uint32_t)targets[i].action_index, 4, 0, "");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+                      "SinActionModel::_unitModel");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 5, 6, 0, 0,
+                      "BattleUnitModel::_buffDetail");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 6, 7, 0, 0,
+                      "BuffDetail::_grantedBuffList");
+            arena.add(WARP_PLUGIN_ARENA_CONTAINER_LEN, 7,
+                      (uint32_t)(8 + (i - start)), 0, 0, "");
+        }
+        if (!arena.run())
+            return out;
+        for (int i = start; i < end; i++)
+            counts[i] = std::min((int)low32(arena.h(8 + (i - start))), kLimit);
     }
-    if (!arena.run())
-        return {};
-    int count = std::min((int)low32(arena.h(8)), kLimit);
-    std::vector<Buff> out;
-    for (int i = 0; i < count; i++) {
-        int base = 20 + i * 3;
-        Buff buff;
-        buff.id = (uint32_t)(arena.h(base) & 0xFFFFFFFFu);
-        buff.keyword = BuffName(buff.id);
-        if (buff.keyword.empty())
+
+    /* 第二遍：把多个单位打包进同一条 Arena。句柄 0-11 复用为临时对象，
+     * 12 起每个 buff 占 3 个输出（id / stack / turn），最多 17 个 buff。 */
+    int idx = 0;
+    while (idx < n) {
+        if (counts[idx] <= 0) {
+            idx++;
             continue;
-        buff.stack = (int)arena.h(base + 1);
-        buff.turn = (int)arena.h(base + 2);
-        out.push_back(std::move(buff));
+        }
+        struct GroupUnit {
+            int target;
+            int count;
+            int base;
+        };
+        std::vector<GroupUnit> group;
+        int used = 0;
+        int scan = idx;
+        while (scan < n && counts[scan] > 0) {
+            int c = counts[scan];
+            if (12 + (used + c) * 3 > WARP_PLUGIN_ARENA_HANDLES)
+                break;
+            group.push_back({scan, c, 12 + used * 3});
+            used += c;
+            scan++;
+        }
+        if (group.empty()) {
+            idx++;
+            continue;
+        }
+
+        arena.reset();
+        for (const GroupUnit &unit : group) {
+            const BuffTarget &target = targets[unit.target];
+            AppendDictPrefix(arena, target.faction);
+            arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3,
+                      (uint32_t)target.action_index, 4, 0, "");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+                      "SinActionModel::_unitModel");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 5, 6, 0, 0,
+                      "BattleUnitModel::_buffDetail");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 6, 7, 0, 0,
+                      "BuffDetail::_grantedBuffList");
+            for (int b = 0; b < unit.count; b++) {
+                int base = unit.base + b * 3;
+                arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 7, (uint32_t)b, 8,
+                          0, "");
+                arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 8, 9, 0, 0,
+                          "BuffModel::_buffData");
+                arena.add(WARP_PLUGIN_ARENA_LOAD_OFFSET, 9, 0x20,
+                          (uint32_t)base, 0, "");
+                arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 8, 10, 0, 0,
+                          "BuffModel::_buffInfo");
+                arena.add(WARP_PLUGIN_ARENA_LOAD_OFFSET, 10, 0x6C,
+                          (uint32_t)(base + 1), 0, "");
+                arena.add(WARP_PLUGIN_ARENA_LOAD_OFFSET, 10, 0x70,
+                          (uint32_t)(base + 2), 0, "");
+            }
+        }
+        if (!arena.run()) {
+            idx = scan;
+            continue;
+        }
+        for (const GroupUnit &unit : group) {
+            std::vector<Buff> &dst = out[unit.target];
+            for (int b = 0; b < unit.count; b++) {
+                int base = unit.base + b * 3;
+                Buff buff;
+                buff.id = (uint32_t)(arena.h(base) & 0xFFFFFFFFu);
+                buff.keyword = BuffName(buff.id);
+                if (buff.keyword.empty())
+                    continue;
+                buff.stack = (int)arena.h(base + 1);
+                buff.turn = (int)arena.h(base + 2);
+                dst.push_back(std::move(buff));
+            }
+        }
+        idx = scan;
+    }
+    return out;
+}
+
+/* 一次 Arena 读取多个敌方 action 的目标列表；超出句柄上限时分段。 */
+std::vector<std::vector<uint64_t>> ReadTargetsBatch(
+    Arena &arena, const std::vector<int> &action_indexes, int limit = 6) {
+    std::vector<std::vector<uint64_t>> out(action_indexes.size());
+    const int per_run = (WARP_PLUGIN_ARENA_HANDLES - 8) / limit;
+    if (per_run <= 0)
+        return out;
+    for (int start = 0; start < (int)action_indexes.size(); start += per_run) {
+        int end = std::min(start + per_run, (int)action_indexes.size());
+        arena.reset();
+        for (int i = start; i < end; i++) {
+            AppendDictPrefix(arena, kFactionEnemy);
+            arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3,
+                      (uint32_t)action_indexes[i], 4, 0, "");
+            arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+                      "SinActionModel::_currentBattleAction");
+            arena.add(WARP_PLUGIN_ARENA_CALL_REF, 5, 6, 0, 0,
+                      "BattleActionModel|BattleActionModel::"
+                      "GetTargetSinActionList");
+            for (int j = 0; j < limit; j++)
+                arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 6, (uint32_t)j,
+                          (uint32_t)(8 + (i - start) * limit + j), 0, "");
+        }
+        if (!arena.run())
+            continue;
+        for (int i = start; i < end; i++) {
+            for (int j = 0; j < limit; j++) {
+                uint64_t ptr = arena.h(8 + (i - start) * limit + j);
+                if (ptr)
+                    out[i].push_back(ptr);
+            }
+        }
     }
     return out;
 }
@@ -744,19 +923,29 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
     snap.round = state.round;
     std::map<uint64_t, size_t> unit_index;
     SkillLocator locator;
+    std::vector<UnitReadTarget> unit_targets;
+    std::set<uint64_t> unit_seen;
     for (int faction = 0; faction < 2; faction++) {
         for (const ActionInfo &action : actions[faction]) {
-            if (!action.unit || unit_index.count(action.unit))
+            if (!action.unit || !unit_seen.insert(action.unit).second)
                 continue;
-            Unit unit;
-            if (!ReadUnit(arena, faction, action.index, unit_cache, unit))
-                continue;
-            unit_index[action.unit] = snap.units.size();
-            for (const UnitSkill &skill : unit.skills)
-                if (!locator.count(skill.id))
-                    locator[skill.id] = {faction, action.index, skill.index};
-            snap.units.push_back(std::move(unit));
+            unit_targets.push_back({faction, action.index});
         }
+    }
+    std::vector<Unit> units = ReadUnitsDynamicBatch(arena, unit_targets);
+    for (size_t k = 0; k < units.size(); k++) {
+        Unit &unit = units[k];
+        if (!unit.ptr)
+            continue;
+        if (!FinalizeUnit(arena, unit_targets[k].faction,
+                          unit_targets[k].action_index, unit_cache, unit))
+            continue;
+        unit_index[unit.ptr] = snap.units.size();
+        for (const UnitSkill &skill : unit.skills)
+            if (!locator.count(skill.id))
+                locator[skill.id] = {unit_targets[k].faction,
+                                     unit_targets[k].action_index, skill.index};
+        snap.units.push_back(std::move(unit));
     }
 
     /* 指令印记只对食指人格（Yi/Don/Faust）生效；队里没有这三人时
@@ -775,7 +964,7 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
     std::map<uint64_t, PrescriptMark> marks;
     if (has_index_unit)
         marks = ReadPrescriptMarks(arena, actions[kFactionPlayer]);
-    DWORD t_slots = GetTickCount();
+    DWORD t_slots0 = GetTickCount();
 
     /* 技能详情读取需要 skill_index；locator 的第二项就是它。 */
     auto detail_for = [&](int skill_id) -> const SkillDetail * {
@@ -915,6 +1104,8 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
         }
     }
 
+    DWORD t_slot_done = GetTickCount();
+
     std::map<uint64_t, int> ptr_to_slot;
     for (const Slot &slot : snap.slots) {
         if (slot.is_ally && slot.action_ptr)
@@ -926,10 +1117,13 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
             enemy_slots.push_back(&slot);
     size_t enemy_count = std::min(actions[kFactionEnemy].size(),
                                   enemy_slots.size());
+    std::vector<int> enemy_indexes;
+    for (size_t i = 0; i < enemy_count; i++)
+        enemy_indexes.push_back(actions[kFactionEnemy][i].index);
+    auto target_lists = ReadTargetsBatch(arena, enemy_indexes);
     for (size_t i = 0; i < enemy_count; i++) {
-        const ActionInfo &action = actions[kFactionEnemy][i];
         Slot &slot = *enemy_slots[i];
-        for (uint64_t ptr : ReadTargetPtrs(arena, kFactionEnemy, action.index)) {
+        for (uint64_t ptr : target_lists[i]) {
             auto it = ptr_to_slot.find(ptr);
             if (it != ptr_to_slot.end() &&
                 std::find(slot.targets.begin(), slot.targets.end(), it->second) ==
@@ -937,6 +1131,7 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
                 slot.targets.push_back(it->second);
         }
     }
+    DWORD t_targets_done = GetTickCount();
 
     int expected = state.slot_count;
     if (expected > 0 && (int)snap.slots.size() != expected)
@@ -946,32 +1141,32 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache,
             return false;
     }
 
-    /* 按行动单位批量补齐 buff：同一单位多槽共用一次读取。 */
-    std::map<uint64_t, std::vector<Buff>> buff_cache;
+    /* 按行动单位收集 buff 目标并批量读取；同一单位只读一次。 */
+    std::vector<BuffTarget> buff_targets;
+    std::vector<size_t> buff_units;
+    std::set<uint64_t> buff_seen;
     for (int faction = 0; faction < 2; faction++) {
         for (const ActionInfo &action : actions[faction]) {
             auto uit = unit_index.find(action.unit);
-            if (uit == unit_index.end())
+            if (uit == unit_index.end() || !buff_seen.insert(action.unit).second)
                 continue;
-            Unit &unit = snap.units[uit->second];
-            auto cached = buff_cache.find(action.unit);
-            if (cached != buff_cache.end()) {
-                unit.buffs = cached->second;
-                continue;
-            }
-            std::vector<Buff> buffs =
-                ReadUnitBuffs(arena, faction, action.index);
-            buff_cache[action.unit] = buffs;
-            unit.buffs = std::move(buffs);
+            buff_targets.push_back({faction, action.index});
+            buff_units.push_back(uit->second);
         }
     }
+    auto buff_lists = ReadBuffsBatch(arena, buff_targets);
+    for (size_t i = 0; i < buff_units.size(); i++)
+        snap.units[buff_units[i]].buffs = std::move(buff_lists[i]);
 
     DWORD t_done = GetTickCount();
     smartp::Logf("snapshot phase: state=%dms actions=%dms units=%dms "
-                 "marks=%dms rest=%dms runs=%ld records=%ld index=%d",
+                 "marks=%dms slots=%dms targets=%dms buffs=%dms "
+                 "runs=%ld records=%ld index=%d",
                  (int)(t_actions - t_state), (int)(t_units - t_actions),
-                 (int)(t_marks - t_units), (int)(t_slots - t_marks),
-                 (int)(t_done - t_slots), arena.runs() - runs0,
+                 (int)(t_marks - t_units), (int)(t_slots0 - t_marks),
+                 (int)(t_slot_done - t_slots0),
+                 (int)(t_targets_done - t_slot_done),
+                 (int)(t_done - t_targets_done), arena.runs() - runs0,
                  arena.records() - records0, has_index_unit ? 1 : 0);
     out = std::move(snap);
     return true;
