@@ -90,6 +90,8 @@ volatile LONG g_p_pending = 0;
 std::mutex g_message_mutex;
 
 smartp::SkillCache g_skill_cache; /* 仅主线程访问 */
+smartp::UnitStaticCache g_unit_cache; /* unit static cache */
+uint64_t g_unit_cache_battle = 0;
 DWORD g_last_auto_check = 0;
 DWORD g_engine_started = 0;
 DWORD g_engine_ms = 0;
@@ -461,8 +463,15 @@ bool RunTakeover(void *self, void *method_info, SelectByWinRateFn original) {
         g_cfg->busy = 1;
         LoadingOverlayGuard loading_overlay;
 
+        if (state.battle_manager &&
+            state.battle_manager != g_unit_cache_battle) {
+            g_unit_cache.clear();
+            g_unit_cache_battle = state.battle_manager;
+        }
+
         smartp::Snapshot snapshot;
-        if (!smartp::BuildSnapshot(read_arena, g_skill_cache, snapshot)) {
+        if (!smartp::BuildSnapshot(read_arena, g_skill_cache, g_unit_cache,
+                                   snapshot)) {
             SetStatus(SMARTP_STATUS_FAILED, SMARTP_ERR_ARENA_FAILED);
             g_cfg->busy = 0;
             SetMessagef("快照读取失败，放行原版");

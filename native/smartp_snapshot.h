@@ -68,6 +68,18 @@ struct Buff {
     int turn = 0;
 };
 
+/* 战斗内不变的单位数据：按单位指针缓存，每回合只校验 instance_id。
+ * 技能池、关键词、等级等重复读取是快照耗时的大头。 */
+struct UnitStatic {
+    int instance_id = 0;
+    int unit_id = 0;
+    int origin_speed = 0;
+    int faction = 0;
+    int level = 0;
+    std::vector<UnitSkill> skills;
+    std::vector<std::string> keywords;
+};
+
 struct Unit {
     uint64_t ptr = 0;
     int instance_id = 0;
@@ -158,6 +170,9 @@ struct Slot {
     int slot_index = 0;
     int speed = 0;
     bool equipped = false;
+    /* 快照时刻该槽已选技能（0 表示空槽），写回时用它避免再读一次 ActionInfo。 */
+    uint32_t current_skill_id = 0;
+    uint32_t current_skill_option = 0;
     std::vector<SkillEntry> available;
     int equipped_defense_index = -1;
     bool has_planned = false;
@@ -180,10 +195,12 @@ struct SkillLoc {
 
 using SkillLocator = std::map<int, SkillLoc>; /* skill id -> 位置 */
 using SkillCache = std::map<int, SkillDetail>;
+using UnitStaticCache = std::map<uint64_t, UnitStatic>;
 
 /* 快照读取。失败返回 false（调用方可重试）。 */
 bool ReadBattleState(Arena &arena, BattleState &out);
-bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out);
+bool BuildSnapshot(Arena &arena, SkillCache &cache, UnitStaticCache &unit_cache,
+                   Snapshot &out);
 bool ReadAction(Arena &arena, int faction, int index, ActionInfo &out);
 std::vector<ActionInfo> ReadActions(Arena &arena, int faction, int limit = 12);
 std::vector<uint64_t> ReadTargetPtrs(Arena &arena, int faction, int index,

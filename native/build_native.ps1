@@ -32,7 +32,7 @@ $incs = @(
     "-I$(Join-Path $Vendor 'bridge')",
     "-I$(Join-Path $Mh 'include')",
     "-I$(Join-Path $Mh 'src\hde')",
-    "-I$(Join-Path $WarpHook 'include')"
+    "-I$(Join-Path $Native 'third_party\warphook\include')"
 )
 
 function Compile-C([string]$file) {

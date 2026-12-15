@@ -127,7 +127,9 @@ std::vector<ActionInfo> ReadActionChunk(Arena &arena, int faction,
                                         const std::vector<int> &indexes) {
     AddDictPrefix(arena, faction);
     std::map<int, int> layout;
-    int base = 20;
+    /* 句柄 0-7 留给前缀/临时对象；每个 action 占 17 个句柄，
+     * 3 个一批是 8 + 51 = 59，仍在 64 个句柄限制内。 */
+    int base = 8;
     for (int ai : indexes) {
         layout[ai] = base;
         arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)ai, 4, 0, "");
@@ -161,9 +163,6 @@ std::vector<ActionInfo> ReadActionChunk(Arena &arena, int faction,
                       (uint32_t)(base + 7 + j), 0, 0,
                       "UnitSinModel::_skillId");
         }
-        arena.add(WARP_PLUGIN_ARENA_INVOKE, 4, (uint32_t)(base + 15), 0, 3,
-                  "SinActionModel_Player|"
-                  "SinActionModel_Player::CheckEquipDefense");
         base += 17;
     }
     std::vector<ActionInfo> out;
@@ -199,9 +198,8 @@ std::vector<ActionInfo> ReadActionChunk(Arena &arena, int faction,
         int raw_speed = (int)arena.h(b + 5);
         info.speed = (raw_speed >= 1000) ? (raw_speed / 1000) : raw_speed;
         info.equipped = low32(arena.h(b + 6)) != 0;
-        /* CheckEquipDefense 在不同游戏版本里签名/返回值不稳定，把 false 当成
-         * 「不可装备」会让守备/反击永远不被选中。这里与玻璃窗一致：默认允许，
-         * 真正写回时 ApplyPlan 还会再做一次校验。 */
+        /* CheckEquipDefense 返回值不稳定且每槽都要一次 INVOKE，已不再调用；
+         * 默认允许守备，真正写回时 ApplyPlan 还会再做一次校验。 */
         info.can_equip_defense = true;
         out.push_back(std::move(info));
     }
@@ -219,9 +217,9 @@ std::vector<ActionInfo> ReadActions(Arena &arena, int faction, int limit) {
     }
     int total = std::min(count, limit);
     std::vector<ActionInfo> out;
-    for (int start = 0; start < total; start += 2) {
+    for (int start = 0; start < total; start += 3) {
         std::vector<int> indexes;
-        for (int i = start; i < std::min(start + 2, total); i++)
+        for (int i = start; i < std::min(start + 3, total); i++)
             indexes.push_back(i);
         std::vector<ActionInfo> chunk = ReadActionChunk(arena, faction, indexes);
         out.insert(out.end(), chunk.begin(), chunk.end());
@@ -254,9 +252,6 @@ bool ReadAction(Arena &arena, int faction, int index, ActionInfo &out) {
     arena.add(WARP_PLUGIN_ARENA_CALL_INT, 4, 31, 0, 0,
               "SinActionModel_Player|"
               "SinActionModel_Player::IsAlreadyEquipedDefense");
-    arena.add(WARP_PLUGIN_ARENA_INVOKE, 4, 32, 0, 3,
-              "SinActionModel_Player|"
-              "SinActionModel_Player::CheckEquipDefense");
     for (int j = 0; j < 8; j++) {
         arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 8, (uint32_t)j,
                   (uint32_t)(15 + j), 0, "");
@@ -329,9 +324,9 @@ struct UnitCall {
     const char *method;
 };
 
-const UnitCall kUnitCalls[] = {
+/* 每回合都可能变化的字段。instance_id 同时用于校验静态缓存是否仍属同一单位。 */
+const UnitCall kUnitDynamicCalls[] = {
     {"instance_id", "get_InstanceID"},
-    {"unit_id", "GetUnitID"},
     {"hp", "get_Hp"},
     {"max_hp", "get_MaxHp"},
     {"mp", "get_Mp"},
@@ -339,20 +334,40 @@ const UnitCall kUnitCalls[] = {
     {"staggered", "IsBreak"},
     {"panic", "IsPanic"},
     {"speed", "GetIntegerOfOverwritedSpeed"},
-    {"origin_speed", "GetIntegerOfOriginSpeed"},
-    {"faction", "get_Faction"},
-    {"level", "GetLevel"},
-    {"alive_on_field", "IsAliveOnBattleField"},
     {"eroded_turn", "IsErodedThisTurn"},
     {"eroded_or_panic", "IsErodedOrPanicThisTurn"},
     {"erosion", "IsErosion"},
     {"ego_erosion", "IsEgoErosion"},
     {"uncontrollable", "IsUncontrollable"},
     {"actionable", "IsActionable"},
+    {"alive_on_field", "IsAliveOnBattleField"},
 };
 
-constexpr int kUnitCallCount =
-    (int)(sizeof(kUnitCalls) / sizeof(kUnitCalls[0]));
+constexpr int kUnitDynamicCount =
+    (int)(sizeof(kUnitDynamicCalls) / sizeof(kUnitDynamicCalls[0]));
+
+/* 一场战斗内不会变化的字段：只读一次，之后按单位指针命中缓存。 */
+const UnitCall kUnitStaticCalls[] = {
+    {"unit_id", "GetUnitID"},
+    {"origin_speed", "GetIntegerOfOriginSpeed"},
+    {"faction", "get_Faction"},
+    {"level", "GetLevel"},
+};
+
+constexpr int kUnitStaticCount =
+    (int)(sizeof(kUnitStaticCalls) / sizeof(kUnitStaticCalls[0]));
+
+const struct {
+    int value;
+    const char *name;
+} kUnitKeywords[] = {
+    {10026, "MIDDLE_FINGER"},     {10068, "SPIDER_HOUSE"},
+    {119, "SPIDER_HOUSE_FATHER"}, {120, "SPIDER_HOUSE_DISCIPLE"},
+    {10085, "SPIDER_HOUSE_CANCELED"}, {10091, "LE_NOIR"},
+};
+
+constexpr int kUnitKeywordCount =
+    (int)(sizeof(kUnitKeywords) / sizeof(kUnitKeywords[0]));
 
 void DeriveActionState(Unit &unit) {
     bool dead = unit.dead != 0;
@@ -371,20 +386,80 @@ void DeriveActionState(Unit &unit) {
                    !eroded && !uncontrollable && actionable;
 }
 
-bool ReadUnit(Arena &arena, int faction, int action_index, Unit &unit) {
+bool ReadUnitDynamic(Arena &arena, int faction, int action_index, Unit &unit) {
     AddDictPrefix(arena, faction);
     arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)action_index, 4, 0,
               "");
     arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
               "SinActionModel::_unitModel");
-    for (int offset = 0; offset < kUnitCallCount; offset++) {
+    for (int i = 0; i < kUnitDynamicCount; i++) {
         char text[248];
         std::snprintf(text, sizeof(text), "BattleUnitModel|BattleUnitModel::%s",
-                      kUnitCalls[offset].method);
-        arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5, (uint32_t)(6 + offset), 0, 0,
-                  text);
+                      kUnitDynamicCalls[i].method);
+        arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5, (uint32_t)(6 + i), 0, 0, text);
     }
-    int skill_base = 6 + kUnitCallCount;
+    if (!arena.run() || arena.h(5) == 0)
+        return false;
+
+    unit = Unit();
+    unit.ptr = arena.h(5);
+    unit.faction = faction;
+    for (int i = 0; i < kUnitDynamicCount; i++) {
+        const char *name = kUnitDynamicCalls[i].name;
+        uint64_t raw = arena.h(6 + i);
+        if (std::strcmp(name, "speed") == 0) {
+            unit.speed = signed32(raw);
+        } else if (std::strcmp(name, "origin_speed") == 0) {
+            unit.origin_speed = signed32(raw);
+        } else {
+            int32_t value = (int32_t)low32(raw);
+            if (std::strcmp(name, "instance_id") == 0)
+                unit.instance_id = value;
+            else if (std::strcmp(name, "hp") == 0)
+                unit.hp = value;
+            else if (std::strcmp(name, "max_hp") == 0)
+                unit.max_hp = value;
+            else if (std::strcmp(name, "mp") == 0)
+                unit.mp = value;
+            else if (std::strcmp(name, "dead") == 0)
+                unit.dead = value;
+            else if (std::strcmp(name, "staggered") == 0)
+                unit.staggered = value;
+            else if (std::strcmp(name, "panic") == 0)
+                unit.panic = value;
+            else if (std::strcmp(name, "eroded_turn") == 0)
+                unit.eroded_turn = value;
+            else if (std::strcmp(name, "eroded_or_panic") == 0)
+                unit.eroded_or_panic = value;
+            else if (std::strcmp(name, "erosion") == 0)
+                unit.erosion = value;
+            else if (std::strcmp(name, "ego_erosion") == 0)
+                unit.ego_erosion = value;
+            else if (std::strcmp(name, "uncontrollable") == 0)
+                unit.uncontrollable = value;
+            else if (std::strcmp(name, "actionable") == 0)
+                unit.actionable = value;
+            else if (std::strcmp(name, "alive_on_field") == 0)
+                unit.alive_on_field = value;
+        }
+    }
+    return true;
+}
+
+bool ReadUnitStatic(Arena &arena, int faction, int action_index,
+                    UnitStatic &out) {
+    AddDictPrefix(arena, faction);
+    arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)action_index, 4, 0,
+              "");
+    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
+              "SinActionModel::_unitModel");
+    for (int i = 0; i < kUnitStaticCount; i++) {
+        char text[248];
+        std::snprintf(text, sizeof(text), "BattleUnitModel|BattleUnitModel::%s",
+                      kUnitStaticCalls[i].method);
+        arena.add(WARP_PLUGIN_ARENA_CALL_INT, 5, (uint32_t)(6 + i), 0, 0, text);
+    }
+    const int skill_base = 6 + kUnitStaticCount;
     arena.add(WARP_PLUGIN_ARENA_CALL_REF, 5, (uint32_t)skill_base, 0, 0,
               "BattleUnitModel|BattleUnitModel::GetSkillList");
     arena.add(WARP_PLUGIN_ARENA_CONTAINER_LEN, (uint32_t)skill_base,
@@ -399,82 +474,10 @@ bool ReadUnit(Arena &arena, int faction, int action_index, Unit &unit) {
         arena.add(WARP_PLUGIN_ARENA_FIELD_GET,
                   (uint32_t)(skill_base + 10 + j),
                   (uint32_t)(skill_base + 18 + j), 0, 0,
-                  "SkillDataModel::id");
-        arena.add(WARP_PLUGIN_ARENA_FIELD_GET,
-                  (uint32_t)(skill_base + 10 + j),
-                  (uint32_t)(skill_base + 26 + j), 0, 0,
                   "SkillDataModel::_defenseType");
     }
-    if (!arena.run() || arena.h(5) == 0)
-        return false;
-
-    uint64_t values[WARP_PLUGIN_ARENA_HANDLES];
-    for (int i = 0; i < WARP_PLUGIN_ARENA_HANDLES; i++)
-        values[i] = arena.h(i);
-
-    unit = Unit();
-    unit.ptr = values[5];
-    unit.faction = faction;
-    int32_t *fields[] = {
-        &unit.instance_id, &unit.unit_id, &unit.hp,      &unit.max_hp,
-        &unit.mp,          &unit.dead,    &unit.staggered, &unit.panic,
-        &unit.speed,       &unit.origin_speed, &unit.faction, &unit.level,
-        &unit.alive_on_field, &unit.eroded_turn, &unit.eroded_or_panic,
-        &unit.erosion,     &unit.ego_erosion, &unit.uncontrollable,
-        &unit.actionable,
-    };
-    for (int offset = 0; offset < kUnitCallCount; offset++) {
-        uint64_t raw = values[6 + offset];
-        if (std::strcmp(kUnitCalls[offset].name, "speed") == 0 ||
-            std::strcmp(kUnitCalls[offset].name, "origin_speed") == 0) {
-            *fields[offset] = signed32(raw);
-        } else {
-            *fields[offset] = (int32_t)low32(raw);
-        }
-    }
-    if (unit.speed < 0)
-        unit.speed = unit.origin_speed > 0 ? unit.origin_speed : 0;
-    if (unit.unit_id <= 0 || unit.unit_id > 50000000)
-        return false;
-    if (unit.instance_id <= 0 || unit.instance_id > 50000000)
-        return false;
-    unit.offense_level = unit.level;
-    unit.defense_level = unit.level;
-    DeriveActionState(unit);
-
-    int count = (int)low32(values[skill_base + 1]);
-    for (int j = 0; j < std::min(count, 8); j++) {
-        uint32_t sid = decode_obscured(values[skill_base + 18 + j]);
-        if (!sid)
-            continue;
-        UnitSkill skill;
-        skill.id = (int)sid;
-        skill.def_type = (int)decode_obscured(values[skill_base + 26 + j]);
-        skill.index = j;
-        skill.data = values[skill_base + 10 + j];
-        unit.skills.push_back(skill);
-    }
-
-    /* Unit keywords：决策规则（中指编队、蜘蛛巢、Le Noir 等）依赖
-     * BattleUnitModel.HasUnitKeyword(UNIT_KEYWORD)。枚举值取自当前游戏
-     * dump.cs；数值缺失时只是少一条关键词，不影响其它决策。 */
-    static const struct {
-        int value;
-        const char *name;
-    } kUnitKeywords[] = {
-        {10026, "MIDDLE_FINGER"},   {10068, "SPIDER_HOUSE"},
-        {119, "SPIDER_HOUSE_FATHER"}, {120, "SPIDER_HOUSE_DISCIPLE"},
-        {10085, "SPIDER_HOUSE_CANCELED"}, {10091, "LE_NOIR"},
-    };
-    arena.reset();
-    AddDictPrefix(arena, faction);
-    arena.add(WARP_PLUGIN_ARENA_CONTAINER_GET, 3, (uint32_t)action_index, 4, 0,
-              "");
-    arena.add(WARP_PLUGIN_ARENA_FIELD_GET, 4, 5, 0, 0,
-              "SinActionModel::_unitModel");
-    const int kwBase = 6;
-    for (size_t k = 0; k < sizeof(kUnitKeywords) / sizeof(kUnitKeywords[0]);
-         ++k) {
+    const int kwBase = skill_base + 26;
+    for (int k = 0; k < kUnitKeywordCount; k++) {
         char text[248];
         std::snprintf(text, sizeof(text),
                       "BattleUnitModel|BattleUnitModel::HasUnitKeyword|i%d",
@@ -482,13 +485,72 @@ bool ReadUnit(Arena &arena, int faction, int action_index, Unit &unit) {
         arena.add(WARP_PLUGIN_ARENA_INVOKE, 5, (uint32_t)(kwBase + k), 0, 3,
                   text);
     }
-    if (arena.run()) {
-        for (size_t k = 0; k < sizeof(kUnitKeywords) / sizeof(kUnitKeywords[0]);
-             ++k) {
-            if (arena.h(kwBase + k))
-                unit.keywords.push_back(kUnitKeywords[k].name);
-        }
+    if (!arena.run() || arena.h(5) == 0)
+        return false;
+
+    out = UnitStatic();
+    out.unit_id = (int)low32(arena.h(6));
+    out.origin_speed = signed32(arena.h(7));
+    out.faction = (int)low32(arena.h(8));
+    out.level = (int)low32(arena.h(9));
+
+    int count = (int)low32(arena.h(skill_base + 1));
+    for (int j = 0; j < std::min(count, 8); j++) {
+        uint32_t sid = decode_obscured(arena.h(skill_base + 10 + j));
+        if (!sid)
+            continue;
+        UnitSkill skill;
+        skill.id = (int)sid;
+        skill.def_type =
+            (int)decode_obscured(arena.h(skill_base + 18 + j));
+        skill.index = j;
+        skill.data = arena.h(skill_base + 10 + j);
+        out.skills.push_back(skill);
     }
+
+    for (int k = 0; k < kUnitKeywordCount; k++) {
+        if (arena.h(kwBase + k))
+            out.keywords.push_back(kUnitKeywords[k].name);
+    }
+    return true;
+}
+
+bool ReadUnit(Arena &arena, int faction, int action_index,
+              UnitStaticCache &cache, Unit &unit) {
+    Unit dynamic;
+    if (!ReadUnitDynamic(arena, faction, action_index, dynamic))
+        return false;
+
+    auto cached = cache.find(dynamic.ptr);
+    if (cached == cache.end() ||
+        cached->second.instance_id != dynamic.instance_id) {
+        UnitStatic fresh;
+        if (!ReadUnitStatic(arena, faction, action_index, fresh))
+            return false;
+        fresh.instance_id = dynamic.instance_id;
+        if (cache.size() >= 256)
+            cache.clear();
+        cached = cache.emplace(dynamic.ptr, std::move(fresh)).first;
+    }
+
+    unit = dynamic;
+    unit.unit_id = cached->second.unit_id;
+    unit.origin_speed = cached->second.origin_speed;
+    unit.faction = cached->second.faction;
+    unit.level = cached->second.level;
+    unit.skills = cached->second.skills;
+    unit.keywords = cached->second.keywords;
+
+    if (unit.speed < 0)
+        unit.speed = unit.origin_speed > 0 ? unit.origin_speed : 0;
+    if (unit.unit_id <= 0 || unit.unit_id > 50000000 ||
+        unit.instance_id <= 0 || unit.instance_id > 50000000) {
+        cache.erase(dynamic.ptr);
+        return false;
+    }
+    unit.offense_level = unit.level;
+    unit.defense_level = unit.level;
+    DeriveActionState(unit);
     return true;
 }
 
@@ -655,7 +717,8 @@ std::map<uint64_t, PrescriptMark> ReadPrescriptMarks(
 
 }  // namespace
 
-bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out) {
+bool BuildSnapshot(Arena &arena, SkillCache &cache,
+                   UnitStaticCache &unit_cache, Snapshot &out) {
     DWORD t_state = GetTickCount();
     const long runs0 = arena.runs();
     const long records0 = arena.records();
@@ -668,8 +731,6 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out) {
     actions[kFactionPlayer] = ReadActions(arena, kFactionPlayer);
     actions[kFactionEnemy] = ReadActions(arena, kFactionEnemy);
 
-    DWORD t_marks = GetTickCount();
-    auto marks = ReadPrescriptMarks(arena, actions[kFactionPlayer]);
     DWORD t_units = GetTickCount();
 
     Snapshot snap;
@@ -682,7 +743,7 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out) {
             if (!action.unit || unit_index.count(action.unit))
                 continue;
             Unit unit;
-            if (!ReadUnit(arena, faction, action.index, unit))
+            if (!ReadUnit(arena, faction, action.index, unit_cache, unit))
                 continue;
             unit_index[action.unit] = snap.units.size();
             for (const UnitSkill &skill : unit.skills)
@@ -691,6 +752,24 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out) {
             snap.units.push_back(std::move(unit));
         }
     }
+
+    /* 指令印记只对食指人格（Yi/Don/Faust）生效；队里没有这三人时
+     * 整段 IndexUtility 调用都可以省掉。 */
+    bool has_index_unit = false;
+    for (const Unit &unit : snap.units) {
+        if (unit.faction != kFactionPlayer)
+            continue;
+        if (unit.unit_id == 10115 || unit.unit_id == 10314 ||
+            unit.unit_id == 10214) {
+            has_index_unit = true;
+            break;
+        }
+    }
+    DWORD t_marks = GetTickCount();
+    std::map<uint64_t, PrescriptMark> marks;
+    if (has_index_unit)
+        marks = ReadPrescriptMarks(arena, actions[kFactionPlayer]);
+    DWORD t_slots = GetTickCount();
 
     /* 技能详情读取需要 skill_index；locator 的第二项就是它。 */
     auto detail_for = [&](int skill_id) -> const SkillDetail * {
@@ -734,6 +813,8 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out) {
             slot.slot_index = action.slot_index;
             slot.speed = action.speed;
             slot.equipped = action.equipped;
+            slot.current_skill_id = action.select_id;
+            slot.current_skill_option = action.select_option;
 
             std::vector<std::tuple<int, std::string, int>> sources;
             if (is_ally) {
@@ -880,11 +961,12 @@ bool BuildSnapshot(Arena &arena, SkillCache &cache, Snapshot &out) {
     }
 
     DWORD t_done = GetTickCount();
-    smartp::Logf("snapshot phase: state=%dms actions=%dms marks=%dms rest=%dms "
-                 "runs=%ld records=%ld",
-                 (int)(t_actions - t_state), (int)(t_marks - t_actions),
-                 (int)(t_units - t_marks), (int)(t_done - t_units),
-                 arena.runs() - runs0, arena.records() - records0);
+    smartp::Logf("snapshot phase: state=%dms actions=%dms units=%dms "
+                 "marks=%dms rest=%dms runs=%ld records=%ld index=%d",
+                 (int)(t_actions - t_state), (int)(t_units - t_actions),
+                 (int)(t_marks - t_units), (int)(t_slots - t_marks),
+                 (int)(t_done - t_slots), arena.runs() - runs0,
+                 arena.records() - records0, has_index_unit ? 1 : 0);
     out = std::move(snap);
     return true;
 }
